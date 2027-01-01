@@ -612,6 +612,36 @@ namespace platf {
     }
 
     /**
+     * @brief Open an encoder that belongs to the device and is used instead of FFmpeg's.
+     *
+     * @param ctx FFmpeg context with all settings, not open yet.
+     * @return True if the device encodes by itself. The FFmpeg context doesn't get opened then.
+     */
+    virtual bool open_encoder(const AVCodecContext &ctx) {
+      return false;
+    }
+
+    /**
+     * @brief Tell whether the device encodes by itself.
+     *
+     * @return True if encode() has to be used instead of FFmpeg.
+     */
+    virtual bool has_encoder() const {
+      return false;
+    }
+
+    /**
+     * @brief Encode the active frame with the device's own encoder.
+     *
+     * @param idr In: whether an IDR frame is wanted. Out: whether it is one.
+     * @param data Gets the encoded frame.
+     * @return 0 on success; nonzero if the encoder has to be recreated.
+     */
+    virtual int encode(bool &idr, std::vector<std::uint8_t> &data) {
+      return -1;
+    }
+
+    /**
      * @brief Set the frame to be encoded.
      * @note Implementations must take ownership of 'frame'.
      *

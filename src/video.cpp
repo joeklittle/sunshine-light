@@ -1829,6 +1829,22 @@ namespace video {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
 
+    if (session.device->has_encoder()) {
+      bool idr = frame->flags & AV_FRAME_FLAG_KEY;
+      std::vector<uint8_t> data;
+      if (session.device->encode(idr, data)) {
+        BOOST_LOG(error) << "The encoder of the device failed"sv;
+        session.device->encode_failed();
+        return -1;
+      }
+
+      auto packet = std::make_unique<packet_raw_generic>(std::move(data), frame_nr, idr);
+      packet->channel_data = channel_data;
+      packet->frame_timestamp = frame_timestamp;
+      packets->raise(std::move(packet));
+      return 0;
+    }
+
     auto &ctx = session.avcodec_ctx;
 
     auto &sps = session.sps;
@@ -2251,6 +2267,12 @@ namespace video {
 
       // Allow the encoding device a final opportunity to set/unset or override any options
       encode_device->init_codec_options(ctx.get(), &options);
+
+      // The device may have a better encoder. Its parameter sets don't get rewritten, so they have to be complete.
+      if (config.videoFormat == 1 && video_format[encoder_t::VUI_PARAMETERS] && encode_device->open_encoder(*ctx)) {
+        av_dict_free(&options);
+        break;
+      }
 
       if (auto status = avcodec_open2(ctx.get(), codec, &options)) {
         char err_str[AV_ERROR_MAX_STRING_SIZE] {0};

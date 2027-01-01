@@ -754,6 +754,7 @@ namespace config {
       1,  // vbaq
       {},  // max_au_size (disabled by default)
       (int) amd::coder_e::_auto,  // coder
+      true,  // two_units
       true,  // direct_convert
     },  // amd
 
@@ -1667,6 +1668,7 @@ namespace config {
     bool_f(vars, "amd_preanalysis", (bool &) video.amd.amd_preanalysis);
     bool_f(vars, "amd_vbaq", (bool &) video.amd.amd_vbaq);
     bool_f(vars, "amd_enforce_hrd", (bool &) video.amd.amd_enforce_hrd);
+    bool_f(vars, "amd_two_units", video.amd.amd_two_units);
     bool_f(vars, "amd_direct_convert", video.amd.amd_direct_convert);
     {
       auto max_au_size = video.amd.amd_max_au_size;

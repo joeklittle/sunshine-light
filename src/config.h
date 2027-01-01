@@ -111,6 +111,7 @@ namespace config {
       std::optional<int> amd_vbaq;  ///< AMF variance-based adaptive-quantization setting; unset uses the encoder default.
       std::optional<int> amd_max_au_size;  ///< Maximum AMF H.264/HEVC access unit size in bits; unset uses the encoder default.
       int amd_coder;  ///< AMF entropy-coding mode.
+      bool amd_two_units;  ///< Whether 4K HEVC pictures with 10 bits are encoded in both video units of the card, one half each.
       bool amd_direct_convert;  ///< Whether the capture device converts desktop frames right into the encoder input, without a copy.
     } amd;  ///< AMD AMF encoder options.
 

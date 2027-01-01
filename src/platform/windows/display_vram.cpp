@@ -19,6 +19,7 @@ extern "C" {
 #include <boost/algorithm/string/predicate.hpp>
 
 // local includes
+#include "amf_split.h"
 #include "display.h"
 #include "misc.h"
 #include "src/config.h"
@@ -150,6 +151,47 @@ namespace platf::dxgi {
   blob_t cursor_vs_hlsl;  ///< Cursor vs hlsl.
 
   /**
+   * @brief Part of the picture that has an encoder input texture of its own.
+   */
+  struct direct_part_t {
+    int top;  ///< First line.
+    int height;  ///< Number of lines.
+  };
+
+  /**
+   * @brief Encoder input texture for one part of the picture, owned by the capture device.
+   */
+  struct direct_target_t {
+    texture2d_t texture;  ///< Encoder input texture.
+    render_target_t Y_rtv;  ///< Y plane of the texture.
+    render_target_t UV_rtv;  ///< UV plane of the texture.
+    HANDLE handle = nullptr;  ///< Shared handle used by the encode device to open the texture.
+
+    direct_target_t() = default;
+    direct_target_t(const direct_target_t &) = delete;
+    direct_target_t &operator=(const direct_target_t &) = delete;
+
+    ~direct_target_t() {
+      reset();
+    }
+
+    /**
+     * @brief Release the texture.
+     */
+    void reset() {
+      Y_rtv.reset();
+      UV_rtv.reset();
+      texture.reset();
+      if (handle) {
+        CloseHandle(handle);
+        handle = nullptr;
+      }
+    }
+  };
+
+  constexpr std::size_t max_direct_parts = 2;  ///< Largest number of encoder input textures per picture.
+
+  /**
    * @brief Describes the encoder input that the capture side may fill directly.
    *
    * Regularly every desktop frame is copied into a texture shared with the encoder's ID3D11Device, which converts
@@ -164,6 +206,7 @@ namespace platf::dxgi {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  ///< Encoder input format, either NV12 or P010.
     int width = 0;  ///< Encoder input width in pixels.
     int height = 0;  ///< Encoder input height in pixels.
+    std::vector<direct_part_t> parts;  ///< The encoder input textures, normally one with the whole picture.
     bool hdr = false;  ///< Whether the display was in HDR mode when the encoder was created.
     ::video::color_t color_vectors {};  ///< Color conversion vectors for the stream's colorspace.
     HANDLE fence_handle = nullptr;  ///< Shared fence of the encoder device, signaled by the capture device.
@@ -206,25 +249,19 @@ namespace platf::dxgi {
     // DXGI format of this image texture
     DXGI_FORMAT format;  ///< DXGI format of the captured texture.
 
-    // Set to true if the frame is in direct_texture, already converted for the encoder that made direct_request.
+    // Set to true if the frame is in direct_targets, already converted for the encoder that made direct_request.
     // The other textures don't contain this frame then.
     bool direct = false;  ///< Whether the frame is available as encoder input only.
 
     // These objects are owned by the display_t's ID3D11Device
-    texture2d_t direct_texture;  ///< Encoder input texture.
-    render_target_t direct_Y_rtv;  ///< Y plane of the encoder input texture.
-    render_target_t direct_UV_rtv;  ///< UV plane of the encoder input texture.
+    std::array<direct_target_t, max_direct_parts> direct_targets;  ///< Encoder input textures.
 
-    HANDLE direct_texture_handle = {};  ///< Shared handle used by the encode device to open direct_texture.
-    std::shared_ptr<direct_request_t> direct_request;  ///< Request that direct_texture was made for.
+    std::shared_ptr<direct_request_t> direct_request;  ///< Request that direct_targets were made for.
     std::uint64_t direct_fence_value = 0;  ///< The frame is complete once the request's fence reached this value.
 
     virtual ~img_d3d_t() override {
       if (encoder_texture_handle) {
         CloseHandle(encoder_texture_handle);
-      }
-      if (direct_texture_handle) {
-        CloseHandle(direct_texture_handle);
       }
     };
   };
@@ -1197,10 +1234,80 @@ namespace platf::dxgi {
         return take_direct(img);
       }
 
-      if (!img.blank && return_to_own_texture()) {
-        return -1;
+      if (!img.blank) {
+        if (return_to_own_texture()) {
+          return -1;
+        }
+        split_img.reset();
       }
+      own_parts_outdated = true;
       return base.convert(img_base);
+    }
+
+    /**
+     * @brief Use both video units of an AMD card, if this is possible with the settings of the stream.
+     */
+    bool open_encoder(const AVCodecContext &ctx) override {
+      DXGI_ADAPTER_DESC adapter_desc;
+      if (!config::video.amd.amd_two_units || split_unusable || base.format != DXGI_FORMAT_P010 ||
+          ctx.width != amf_split_encoder_t::width || ctx.height != amf_split_encoder_t::height ||
+          !base.display || FAILED(base.display->adapter->GetDesc(&adapter_desc)) || adapter_desc.VendorId != 0x1002) {
+        return false;
+      }
+      if (ctx.refs > 1 || config::video.amd.amd_preanalysis.value_or(0) > 0) {
+        BOOST_LOG(info) << "Encoding with one video unit of the card, both can't be used with "sv << (ctx.refs > 1 ? "several reference frames"sv : "AMF pre-analysis"sv);
+        return false;
+      }
+
+      split = amf_split_encoder_t::create(base.device.get(), ctx);
+      if (!split) {
+        split_failed(true);
+        return false;
+      }
+
+      for (int part = 0; part < 2; ++part) {
+        D3D11_TEXTURE2D_DESC desc {};
+        desc.Width = ctx.width;
+        desc.Height = split->layout().lines(part);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.Format = base.format;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        const auto status = base.device->CreateTexture2D(&desc, nullptr, &own_parts[part]);
+        if (FAILED(status)) {
+          BOOST_LOG(error) << "Failed to create an encoder input texture [0x"sv << util::hex(status).to_string_view() << ']';
+          split.reset();
+          return false;
+        }
+      }
+      own_parts_outdated = true;
+      return true;
+    }
+
+    bool has_encoder() const override {
+      return (bool) split;
+    }
+
+    /**
+     * @brief Encode the active frame with both video units.
+     */
+    int encode(bool &idr, std::vector<std::uint8_t> &data) override {
+      if (split_img) {
+        return split->encode({split_input[0].get(), split_input[1].get()}, *frame, idr, data) ? 0 : -1;
+      }
+
+      if (own_parts_outdated) {
+        for (int part = 0; part < 2; ++part) {
+          const UINT top = split->layout().top(part);
+          const D3D11_BOX box {0, top, 0, (UINT) frame->width, top + split->layout().lines(part), 1};
+          base.device_ctx->CopySubresourceRegion(own_parts[part].get(), 0, 0, 0, 0, base.output_texture.get(), 0, &box);
+        }
+        own_parts_outdated = false;
+      }
+      return split->encode({own_parts[0].get(), own_parts[1].get()}, *frame, idr, data) ? 0 : -1;
     }
 
     /**
@@ -1212,9 +1319,30 @@ namespace platf::dxgi {
     }
 
     /**
+     * @brief Don't use both video units anymore, unless the device got lost, which says nothing about them.
+     *
+     * @param at_start Whether the stream hasn't begun yet. The reason is in the log then, and it may just be a card with one unit.
+     */
+    void split_failed(bool at_start) {
+      if (base.device->GetDeviceRemovedReason() == S_OK) {
+        constexpr auto message = "Encoding with one video unit of the card until Sunshine gets restarted"sv;
+        if (at_start) {
+          BOOST_LOG(info) << message;
+        } else {
+          BOOST_LOG(warning) << message;
+        }
+        split_unusable = true;
+      }
+    }
+
+    /**
      * @brief Don't rely on directly converted frames anymore if the encoder failed with one.
      */
     void encode_failed() override {
+      if (split) {
+        split_failed(false);
+        return;
+      }
       if (own_buffer && frame->data[0] != own_data[0]) {
         BOOST_LOG(warning) << "The encoder failed with a directly converted frame, desktop frames will be copied until Sunshine gets restarted"sv;
         direct_unusable = true;
@@ -1323,7 +1451,7 @@ namespace platf::dxgi {
      */
     struct direct_img_ctx_t {
       texture2d_t::const_pointer capture_texture_p = nullptr;  ///< Used to notice that the image got a new texture, not safe to use.
-      texture2d_t texture;  ///< The texture opened by our device.
+      std::array<texture2d_t, max_direct_parts> textures;  ///< The textures opened by our device.
       std::weak_ptr<const platf::img_t> img_weak;  ///< Used to notice that the image is gone.
     };
 
@@ -1355,6 +1483,13 @@ namespace platf::dxgi {
       request->format = base.format;
       request->width = frame->width;
       request->height = frame->height;
+      if (split) {
+        for (int part = 0; part < 2; ++part) {
+          request->parts.push_back({split->layout().top(part), split->layout().lines(part)});
+        }
+      } else {
+        request->parts.push_back({0, frame->height});
+      }
       request->hdr = base.display->is_hdr();
       request->color_vectors = *color_vectors;
 
@@ -1397,13 +1532,14 @@ namespace platf::dxgi {
       }
 
       auto &img_ctx = direct_img_ctxs[img.id];
-      if (!img_ctx.texture || img_ctx.capture_texture_p != img.direct_texture.get()) {
-        img_ctx.texture.reset();
-
+      if (!img_ctx.textures[0] || img_ctx.capture_texture_p != img.direct_targets[0].texture.get()) {
         device1_t device1;
         auto status = base.device->QueryInterface(__uuidof(ID3D11Device1), (void **) &device1);
-        if (SUCCEEDED(status)) {
-          status = device1->OpenSharedResource1(img.direct_texture_handle, __uuidof(ID3D11Texture2D), (void **) &img_ctx.texture);
+        for (std::size_t i = 0; i < direct_request->parts.size(); ++i) {
+          img_ctx.textures[i].reset();
+          if (SUCCEEDED(status)) {
+            status = device1->OpenSharedResource1(img.direct_targets[i].handle, __uuidof(ID3D11Texture2D), (void **) &img_ctx.textures[i]);
+          }
         }
         if (FAILED(status)) {
           BOOST_LOG(warning) << "Direct conversion failed to open the encoder input texture [0x"sv << util::hex(status).to_string_view() << "], going back to copying"sv;
@@ -1412,7 +1548,7 @@ namespace platf::dxgi {
           return 0;
         }
 
-        img_ctx.capture_texture_p = img.direct_texture.get();
+        img_ctx.capture_texture_p = img.direct_targets[0].texture.get();
         img_ctx.img_weak = img.weak_from_this();
       }
 
@@ -1423,10 +1559,20 @@ namespace platf::dxgi {
         return -1;
       }
 
+      if (split) {
+        // The capture side doesn't reuse the image as long as we hold it
+        split_img = img.shared_from_this();
+        for (int part = 0; part < 2; ++part) {
+          img_ctx.textures[part]->AddRef();
+          split_input[part].reset(img_ctx.textures[part].get());
+        }
+        return 0;
+      }
+
       auto direct_frame = std::make_unique<direct_frame_t>();
       direct_frame->img = img.shared_from_this();
-      img_ctx.texture->AddRef();
-      direct_frame->texture.reset(img_ctx.texture.get());
+      img_ctx.textures[0]->AddRef();
+      direct_frame->texture.reset(img_ctx.textures[0].get());
 
       auto buffer = av_buffer_create(
         (std::uint8_t *) direct_frame.get(),
@@ -1502,6 +1648,7 @@ namespace platf::dxgi {
 
     // Shared by all encode devices, so that a recreated encoder doesn't run into the same failure again
     static inline std::atomic<bool> direct_unusable = false;  ///< Whether direct frames caused a failure of the encoder.
+    static inline std::atomic<bool> split_unusable = false;  ///< Whether encoding with both video units didn't work.
 
     // The members below use the device of the base, which is destroyed last
     d3d_base_encode_device base;
@@ -1513,6 +1660,12 @@ namespace platf::dxgi {
 
     util::safe_ptr<AVBufferRef, free_buffer> own_buffer;  ///< Buffer of the texture that base.convert() renders to.
     std::array<std::uint8_t *, 2> own_data {};  ///< Data pointers of the texture that base.convert() renders to.
+
+    std::unique_ptr<amf_split_encoder_t> split;  ///< Encoder that uses both video units, if this is possible.
+    std::array<texture2d_t, 2> own_parts;  ///< Its input, copied from the texture that base.convert() renders to.
+    bool own_parts_outdated = true;  ///< Whether base.convert() has been used since the last copy.
+    std::array<texture2d_t, 2> split_input;  ///< Its input from a directly converted image.
+    std::shared_ptr<platf::img_t> split_img;  ///< The directly converted image, if it is the active one.
 
     frame_t hwframe;
   };
@@ -1727,7 +1880,7 @@ namespace platf::dxgi {
      * @return True when the image contains the frame, or will do so once the fence reached the image's value.
      */
     bool convert(ID3D11Texture2D *src, img_d3d_t &img) {
-      if (!prepare_texture(img)) {
+      if (!prepare_textures(img)) {
         return false;
       }
 
@@ -1744,17 +1897,24 @@ namespace platf::dxgi {
       device_ctx->PSSetConstantBuffers(0, 1, &color_matrix);
       device_ctx->PSSetShaderResources(0, 1, &src_res);
 
-      device_ctx->OMSetRenderTargets(1, &img.direct_Y_rtv, nullptr);
+      // Every texture only gets the lines of its part, because the rest is outside of it
+      const auto draw = [&](render_target_t direct_target_t::*rtv, const D3D11_VIEWPORT &picture, int subsampling) {
+        for (std::size_t i = 0; i < request->parts.size(); ++i) {
+          auto viewport = picture;
+          viewport.TopLeftY -= request->parts[i].top / subsampling;
+          device_ctx->OMSetRenderTargets(1, &(img.direct_targets[i].*rtv), nullptr);
+          device_ctx->RSSetViewports(1, &viewport);
+          device_ctx->Draw(3, 0);
+        }
+      };
+
       device_ctx->VSSetShader(Y_vs.get(), nullptr, 0);
       device_ctx->PSSetShader(Y_ps.get(), nullptr, 0);
-      device_ctx->RSSetViewports(1, &Y_viewport);
-      device_ctx->Draw(3, 0);
+      draw(&direct_target_t::Y_rtv, Y_viewport, 1);
 
-      device_ctx->OMSetRenderTargets(1, &img.direct_UV_rtv, nullptr);
       device_ctx->VSSetShader(UV_vs.get(), nullptr, 0);
       device_ctx->PSSetShader(UV_ps.get(), nullptr, 0);
-      device_ctx->RSSetViewports(1, &UV_viewport);
-      device_ctx->Draw(3, 0);
+      draw(&direct_target_t::UV_rtv, UV_viewport, 2);
 
       ID3D11RenderTargetView *empty_rtv = nullptr;
       device_ctx->OMSetRenderTargets(1, &empty_rtv, nullptr);
@@ -1795,25 +1955,37 @@ namespace platf::dxgi {
      * @param img Image from the pool.
      * @return True when the image can be used.
      */
-    bool prepare_texture(img_d3d_t &img) {
-      if (img.direct_texture && img.direct_request == request) {
+    bool prepare_textures(img_d3d_t &img) {
+      if (img.direct_targets[0].texture && img.direct_request == request) {
         return true;
       }
 
       img.direct_request.reset();
-      img.direct_Y_rtv.reset();
-      img.direct_UV_rtv.reset();
-      img.direct_texture.reset();
-      if (img.direct_texture_handle) {
-        CloseHandle(img.direct_texture_handle);
-        img.direct_texture_handle = nullptr;
+      for (auto &target : img.direct_targets) {
+        target.reset();
       }
+      for (std::size_t i = 0; i < request->parts.size(); ++i) {
+        if (!prepare_texture(img.direct_targets[i], request->parts[i].height)) {
+          return false;
+        }
+      }
+      img.direct_request = request;
+      return true;
+    }
 
+    /**
+     * @brief Create an encoder input texture.
+     *
+     * @param target Gets the texture.
+     * @param height Number of lines.
+     * @return True on success.
+     */
+    bool prepare_texture(direct_target_t &target, int height) {
       // Without keyed mutex, because the encoder wouldn't know about it. The fence tells when the frame is complete
       // and the image isn't reused before the encoder has released the frame.
       D3D11_TEXTURE2D_DESC desc {};
       desc.Width = request->width;
-      desc.Height = request->height;
+      desc.Height = height;
       desc.MipLevels = 1;
       desc.ArraySize = 1;
       desc.SampleDesc.Count = 1;
@@ -1821,34 +1993,33 @@ namespace platf::dxgi {
       desc.Format = request->format;
       desc.BindFlags = D3D11_BIND_RENDER_TARGET;
       desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-      if (failed(device->CreateTexture2D(&desc, nullptr, &img.direct_texture), "create an encoder input texture"sv)) {
+      if (failed(device->CreateTexture2D(&desc, nullptr, &target.texture), "create an encoder input texture"sv)) {
         return false;
       }
 
       D3D11_RENDER_TARGET_VIEW_DESC rtv_desc {};
       rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
       rtv_desc.Format = request->format == DXGI_FORMAT_P010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
-      if (failed(device->CreateRenderTargetView(img.direct_texture.get(), &rtv_desc, &img.direct_Y_rtv), "create a Y render target"sv)) {
+      if (failed(device->CreateRenderTargetView(target.texture.get(), &rtv_desc, &target.Y_rtv), "create a Y render target"sv)) {
         return false;
       }
       rtv_desc.Format = request->format == DXGI_FORMAT_P010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
-      if (failed(device->CreateRenderTargetView(img.direct_texture.get(), &rtv_desc, &img.direct_UV_rtv), "create a UV render target"sv)) {
+      if (failed(device->CreateRenderTargetView(target.texture.get(), &rtv_desc, &target.UV_rtv), "create a UV render target"sv)) {
         return false;
       }
 
       resource1_t resource;
-      if (failed(img.direct_texture->QueryInterface(__uuidof(IDXGIResource1), (void **) &resource), "query IDXGIResource1"sv) ||
-          failed(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &img.direct_texture_handle), "share an encoder input texture"sv)) {
+      if (failed(target.texture->QueryInterface(__uuidof(IDXGIResource1), (void **) &resource), "query IDXGIResource1"sv) ||
+          failed(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &target.handle), "share an encoder input texture"sv)) {
         return false;
       }
 
       // Clear the texture to ensure the aspect ratio padding is black
       const float Y_black[] = {0.0f, 0.0f, 0.0f, 0.0f};
-      device_ctx->ClearRenderTargetView(img.direct_Y_rtv.get(), Y_black);
+      device_ctx->ClearRenderTargetView(target.Y_rtv.get(), Y_black);
       const float UV_black[] = {0.5f, 0.5f, 0.5f, 0.5f};
-      device_ctx->ClearRenderTargetView(img.direct_UV_rtv.get(), UV_black);
+      device_ctx->ClearRenderTargetView(target.UV_rtv.get(), UV_black);
 
-      img.direct_request = request;
       return true;
     }
 
