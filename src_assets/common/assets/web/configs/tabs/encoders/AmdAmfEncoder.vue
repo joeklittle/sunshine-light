@@ -122,6 +122,22 @@ const config = ref(props.config)
         </div>
       </div>
     </div>
+
+    <!-- Conversion without a copy -->
+    <Checkbox class="mb-3"
+              id="amd_direct_convert"
+              locale-prefix="config"
+              v-model="config.amd_direct_convert"
+              default="true"
+    ></Checkbox>
+
+    <!-- Both video units for one picture -->
+    <Checkbox class="mb-3"
+              id="amd_two_units"
+              locale-prefix="config"
+              v-model="config.amd_two_units"
+              default="true"
+    ></Checkbox>
   </div>
 </template>
 

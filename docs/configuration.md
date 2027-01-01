@@ -2984,6 +2984,64 @@ supported on the current platform.
     </tr>
 </table>
 
+### amd_direct_convert
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Convert desktop frames right into the encoder's input instead of copying them first. The encoder gets the same
+            picture bit for bit. This is used with Desktop Duplication ([capture](#capture) method `ddx`, the default)
+            while there is exactly one viewer and the mouse pointer doesn't have to be drawn into the picture. Otherwise
+            frames are copied as usual.
+            @note{This option only applies to Windows when using amdvce [encoder](#encoder).}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            amd_direct_convert = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### amd_two_units
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Encode 4K HEVC pictures with both video units of the card, one half in each. Every start of a stream encodes
+            three test pictures first. If the card doesn't have two units or anything isn't as expected, one unit is used
+            as usual. The same goes for [amd_preanalysis](#amd_preanalysis) and for clients that ask for more than one
+            reference frame.
+            @note{This option only applies to Windows when using amdvce [encoder](#encoder), and only to HEVC with 10 bits
+            (HDR) at 3840x2160.}
+            @note{Pictures consist of 13 slices up to 100 frames per second and of 32 slices above, even if the client asks
+            for fewer.}
+            @warning{This relies on memory of the encoder that isn't documented by AMD, and was only tested with one card.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            amd_two_units = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ## VideoToolbox Encoder
 
 ### vt_coder
