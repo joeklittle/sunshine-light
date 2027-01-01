@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 360" width="860" height="360" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Frames per second that get through, of 144</title>
+<desc>Card 80% busy with other work: Normal Sunshine 59, Lighter, one unit 87, Both units 144; Light load: Normal Sunshine 82, Lighter, one unit 89, Both units 144</desc>
+<text x="24" y="36" fill="#191919" font-size="18" font-weight="600" text-anchor="start">Of 144 new frames per second, this many get through</text>
+<text x="24" y="59" fill="#666666" font-size="14" font-weight="400" text-anchor="start">4K HDR, HEVC 10 bit, AMF preset "quality", 119 Mbit/s. Measured with a test program, not in a game.</text>
+<text x="24" y="100" fill="#191919" font-size="15" font-weight="600" text-anchor="start">Card 80% busy with other work</text>
+<text x="164" y="132" fill="#191919" font-size="14" font-weight="400" text-anchor="end">Normal Sunshine</text>
+<path d="M176 116h239.9a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-239.9z" fill="#b9b9b9"/>
+<text x="428.9" y="132" fill="#191919" font-size="15" font-weight="400" text-anchor="start">59</text>
+<text x="164" y="162" fill="#191919" font-size="14" font-weight="400" text-anchor="end">Lighter, one unit</text>
+<path d="M176 146h355.6a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-355.6z" fill="#b9b9b9"/>
+<text x="544.6" y="162" fill="#191919" font-size="15" font-weight="400" text-anchor="start">87</text>
+<text x="164" y="192" fill="#191919" font-size="14" font-weight="600" text-anchor="end">Both units</text>
+<path d="M176 176h591.2a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-591.2z" fill="#257de0"/>
+<text x="780.2" y="192" fill="#191919" font-size="15" font-weight="600" text-anchor="start">144</text>
+<text x="24" y="236" fill="#191919" font-size="15" font-weight="600" text-anchor="start">Light load</text>
+<text x="164" y="268" fill="#191919" font-size="14" font-weight="400" text-anchor="end">Normal Sunshine</text>
+<path d="M176 252h334.9a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-334.9z" fill="#b9b9b9"/>
+<text x="523.9" y="268" fill="#191919" font-size="15" font-weight="400" text-anchor="start">82</text>
+<text x="164" y="298" fill="#191919" font-size="14" font-weight="400" text-anchor="end">Lighter, one unit</text>
+<path d="M176 282h363.9a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-363.9z" fill="#b9b9b9"/>
+<text x="552.9" y="298" fill="#191919" font-size="15" font-weight="400" text-anchor="start">89</text>
+<text x="164" y="328" fill="#191919" font-size="14" font-weight="600" text-anchor="end">Both units</text>
+<path d="M176 312h591.2a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-591.2z" fill="#257de0"/>
+<text x="780.2" y="328" fill="#191919" font-size="15" font-weight="600" text-anchor="start">144</text>
+<path d="M176 112V344" stroke="#c9c9c9"/>
+</svg>

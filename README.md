@@ -1,3 +1,7 @@
+> [!NOTE]
+> This is an unofficial version of Sunshine, modified in December 2026. It isn't affiliated with LizardByte.
+> What is different and how to build it: [.github/README.md](.github/README.md)
+
 <div align="center">
   <img
     src="sunshine.svg"

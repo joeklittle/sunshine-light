@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>How one picture is encoded by two video units</title>
+<desc>The desktop frame is divided at a seam. Unit 1 encodes rows 1 to 20 and sends 1 to 18, unit 2 encodes rows 15 to 34 and sends 19 to 34. After every picture they swap the lines at the seam in their reference pictures. The slices are joined into one ordinary HEVC picture.</desc>
+<defs><pattern id="b" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="6" fill="#257de0"/></pattern><pattern id="o" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="6" fill="#f47230"/></pattern><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 9 5 1 9" fill="none" stroke="#666666" stroke-width="1.8"/></marker></defs>
+<text x="24" y="40" fill="#191919" font-size="17" font-weight="600" text-anchor="start">Desktop frame</text>
+<text x="24" y="62" fill="#666666" font-size="14" font-weight="400" text-anchor="start">3840 x 2160, 34 rows</text>
+<rect x="24" y="84" width="184" height="272" rx="4" fill="#efefef" stroke="#c9c9c9"/>
+<path d="M24 228H208" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="116" y="219" fill="#666666" font-size="14" font-weight="400" text-anchor="middle">seam</text>
+<path d="M216 148H272" stroke="#666666" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M216 316H496" stroke="#666666" stroke-width="1.8" marker-end="url(#a)"/>
+<text x="280" y="40" fill="#191919" font-size="17" font-weight="600" text-anchor="start">Two encoders, one per video unit</text>
+<text x="280" y="62" fill="#666666" font-size="14" font-weight="400" text-anchor="start">Each one also encodes two to four rows beyond the seam</text>
+<rect x="280" y="84" width="152" height="160" rx="4" fill="url(#b)" stroke="#257de0" stroke-width="1.5"/>
+<rect x="280" y="84" width="152" height="144" rx="4" fill="#257de0"/>
+<text x="356" y="152.0" fill="#ffffff" font-size="17" font-weight="600" text-anchor="middle">Unit 1</text>
+<text x="356" y="173.0" fill="#ffffff" font-size="14" font-weight="400" text-anchor="middle">sends rows 1 to 18</text>
+<rect x="504" y="196" width="152" height="160" rx="4" fill="url(#o)" stroke="#f47230" stroke-width="1.5"/>
+<rect x="504" y="228" width="152" height="128" rx="4" fill="#f47230"/>
+<text x="580" y="288.0" fill="#191919" font-size="17" font-weight="600" text-anchor="middle">Unit 2</text>
+<text x="580" y="309.0" fill="#191919" font-size="14" font-weight="400" text-anchor="middle">sends rows 19 to 34</text>
+<path d="M436 216.8H500" stroke="#666666" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M500 237.6H436" stroke="#666666" stroke-width="1.8" marker-end="url(#a)"/>
+<text x="504" y="132" fill="#191919" font-size="14" font-weight="400" text-anchor="start">After every picture both</text>
+<text x="504" y="152" fill="#191919" font-size="14" font-weight="400" text-anchor="start">swap the lines at the seam</text>
+<text x="504" y="172" fill="#191919" font-size="14" font-weight="400" text-anchor="start">in their reference pictures</text>
+<path d="M436 100H716" stroke="#666666" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M664 316H716" stroke="#666666" stroke-width="1.8" marker-end="url(#a)"/>
+<text x="724" y="40" fill="#191919" font-size="17" font-weight="600" text-anchor="start">One ordinary HEVC picture</text>
+<text x="724" y="62" fill="#666666" font-size="14" font-weight="400" text-anchor="start">13 slices, joined without re-encoding</text>
+<rect x="724" y="85" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="101" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="117" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="133" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="149" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="165" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="181" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="197" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="213" width="184" height="14" rx="2" fill="#257de0"/>
+<rect x="724" y="229" width="184" height="30" rx="2" fill="#f47230"/>
+<rect x="724" y="261" width="184" height="30" rx="2" fill="#f47230"/>
+<rect x="724" y="293" width="184" height="30" rx="2" fill="#f47230"/>
+<rect x="724" y="325" width="184" height="30" rx="2" fill="#f47230"/>
+<rect x="24" y="386" width="26" height="14" rx="2" fill="url(#b)" stroke="#257de0"/>
+<rect x="56" y="386" width="26" height="14" rx="2" fill="url(#o)" stroke="#f47230"/>
+<text x="92" y="398" fill="#666666" font-size="14" font-weight="400" text-anchor="start">encoded as well, but not sent</text>
+<text x="936" y="398" fill="#666666" font-size="14" font-weight="400" text-anchor="end">Layout for up to 100 fps</text>
+</svg>
