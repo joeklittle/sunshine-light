@@ -4,6 +4,11 @@
  */
 #pragma once
 
+// standard includes
+#include <map>
+#include <memory>
+#include <mutex>
+
 // platform includes
 #include <d3d11.h>
 #include <d3d11_4.h>
@@ -104,6 +109,18 @@ namespace platf::dxgi {
    * @brief Owning COM pointer for the D3D11 multithread-protection interface.
    */
   using multithread_t = util::safe_ptr<ID3D11Multithread, Release<ID3D11Multithread>>;
+  /**
+   * @brief Owning D3D11.4 device pointer, needed for fences.
+   */
+  using device5_t = util::safe_ptr<ID3D11Device5, Release<ID3D11Device5>>;
+  /**
+   * @brief Owning D3D11.3 device context pointer, needed for fences.
+   */
+  using device_ctx4_t = util::safe_ptr<ID3D11DeviceContext4, Release<ID3D11DeviceContext4>>;
+  /**
+   * @brief Owning D3D11 fence pointer.
+   */
+  using fence_t = util::safe_ptr<ID3D11Fence, Release<ID3D11Fence>>;
   /**
    * @brief Owning COM pointer for a D3D11 vertex shader.
    */
@@ -525,6 +542,9 @@ namespace platf::dxgi {
     texture2d_t texture;  ///< D3D11 texture backing the captured frame.
   };
 
+  struct direct_request_t;
+  class direct_converter_t;
+
   /**
    * Display component for devices that use hardware encoders.
    */
@@ -576,7 +596,31 @@ namespace platf::dxgi {
      */
     std::unique_ptr<nvenc_encode_device_t> make_nvenc_encode_device(pix_fmt_e pix_fmt) override;
 
+    /**
+     * @brief Remember an encode device that gets its frames from this display.
+     *
+     * @param encoder Identifies the encode device.
+     * @param request Encoder input the capture side may fill directly, or null if it needs regular images.
+     */
+    void set_encoder(const void *encoder, std::shared_ptr<direct_request_t> request);
+    /**
+     * @brief Forget an encode device.
+     *
+     * @param encoder Identifies the encode device.
+     */
+    void remove_encoder(const void *encoder);
+    /**
+     * @brief Get the encoder input the capture side should fill directly.
+     *
+     * @return Request of the only encoder, or null if regular images are needed.
+     */
+    std::shared_ptr<direct_request_t> get_direct_request();
+
     std::atomic<uint32_t> next_image_id;  ///< Next image ID.
+
+  private:
+    std::mutex encoders_mutex;  ///< Protects encoders.
+    std::map<const void *, std::shared_ptr<direct_request_t>> encoders;  ///< Encode devices that get their frames from this display.
   };
 
   /**
@@ -702,6 +746,22 @@ namespace platf::dxgi {
     texture2d_t old_surface_delayed_destruction;  ///< Old surface delayed destruction.
     std::chrono::steady_clock::time_point old_surface_timestamp;  ///< Old surface timestamp.
     std::variant<std::monostate, texture2d_t, std::shared_ptr<platf::img_t>> last_frame_variant;  ///< Last frame variant.
+
+    ~display_ddup_vram_t() override;
+
+  private:
+    /**
+     * @brief Convert a captured desktop frame right into the encoder input, if the encoder asked for it.
+     *
+     * @param src Desktop frame, owned by the duplication.
+     * @param img Image from the pool that takes the result.
+     * @return True if the image is ready, false if the frame has to be copied into the image as usual.
+     */
+    bool convert_direct(ID3D11Texture2D *src, platf::img_t &img);
+
+    std::shared_ptr<direct_converter_t> direct_converter;  ///< Converter for the current request, only used by the capture thread.
+    std::uint64_t direct_frames = 0;  ///< Number of desktop frames converted without a copy.
+    std::uint64_t copied_frames = 0;  ///< Number of desktop frames copied into an image or the mouse cursor surface.
   };
 
   /**

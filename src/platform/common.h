@@ -606,6 +606,12 @@ namespace platf {
     }
 
     /**
+     * @brief Called when the encoder failed with the active frame. The encoder gets recreated afterwards.
+     */
+    virtual void encode_failed() {
+    }
+
+    /**
      * @brief Set the frame to be encoded.
      * @note Implementations must take ownership of 'frame'.
      *
@@ -791,6 +797,8 @@ namespace platf {
     int height {0};  ///< Height of the captured display in physical pixels.
     int logical_width {0};  ///< Width of the captured display after display scaling.
     int logical_height {0};  ///< Height of the captured display after display scaling.
+
+    std::size_t image_consumers {1};  ///< Number of sessions that get the captured images, only used by the capture thread.
 
   protected:
     // collect capture timing data (at loglevel debug)

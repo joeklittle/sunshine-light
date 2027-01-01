@@ -150,6 +150,38 @@ namespace platf::dxgi {
   blob_t cursor_vs_hlsl;  ///< Cursor vs hlsl.
 
   /**
+   * @brief Describes the encoder input that the capture side may fill directly.
+   *
+   * Regularly every desktop frame is copied into a texture shared with the encoder's ID3D11Device, which converts
+   * the copy into the encoder input. If a display feeds exactly one encoder and this encoder made a request like
+   * this, the capture device converts the desktop frame right into a shared encoder input texture instead. The
+   * result is the same, but the copy isn't needed.
+   *
+   * Filled by the encoder thread before the display gets to know it and constant from then on, except for
+   * `fence_value` and `failed`.
+   */
+  struct direct_request_t {
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  ///< Encoder input format, either NV12 or P010.
+    int width = 0;  ///< Encoder input width in pixels.
+    int height = 0;  ///< Encoder input height in pixels.
+    bool hdr = false;  ///< Whether the display was in HDR mode when the encoder was created.
+    ::video::color_t color_vectors {};  ///< Color conversion vectors for the stream's colorspace.
+    HANDLE fence_handle = nullptr;  ///< Shared fence of the encoder device, signaled by the capture device.
+    std::uint64_t fence_value = 0;  ///< Last value the fence was signaled with, only used by the capture thread.
+    std::atomic<bool> failed = false;  ///< Set by either side if it doesn't work, the regular way is used from then on.
+
+    direct_request_t() = default;
+    direct_request_t(const direct_request_t &) = delete;
+    direct_request_t &operator=(const direct_request_t &) = delete;
+
+    ~direct_request_t() {
+      if (fence_handle) {
+        CloseHandle(fence_handle);
+      }
+    }
+  };
+
+  /**
    * @brief D3D-backed captured image and duplication metadata.
    */
   struct img_d3d_t: public platf::img_t {
@@ -174,9 +206,25 @@ namespace platf::dxgi {
     // DXGI format of this image texture
     DXGI_FORMAT format;  ///< DXGI format of the captured texture.
 
+    // Set to true if the frame is in direct_texture, already converted for the encoder that made direct_request.
+    // The other textures don't contain this frame then.
+    bool direct = false;  ///< Whether the frame is available as encoder input only.
+
+    // These objects are owned by the display_t's ID3D11Device
+    texture2d_t direct_texture;  ///< Encoder input texture.
+    render_target_t direct_Y_rtv;  ///< Y plane of the encoder input texture.
+    render_target_t direct_UV_rtv;  ///< UV plane of the encoder input texture.
+
+    HANDLE direct_texture_handle = {};  ///< Shared handle used by the encode device to open direct_texture.
+    std::shared_ptr<direct_request_t> direct_request;  ///< Request that direct_texture was made for.
+    std::uint64_t direct_fence_value = 0;  ///< The frame is complete once the request's fence reached this value.
+
     virtual ~img_d3d_t() override {
       if (encoder_texture_handle) {
         CloseHandle(encoder_texture_handle);
+      }
+      if (direct_texture_handle) {
+        CloseHandle(direct_texture_handle);
       }
     };
   };
@@ -470,6 +518,16 @@ namespace platf::dxgi {
    */
   class d3d_base_encode_device final {
   public:
+    d3d_base_encode_device() = default;
+    d3d_base_encode_device(const d3d_base_encode_device &) = delete;
+    d3d_base_encode_device &operator=(const d3d_base_encode_device &) = delete;
+
+    ~d3d_base_encode_device() {
+      if (auto vram_display = std::dynamic_pointer_cast<display_vram_t>(display)) {
+        vram_display->remove_encoder(this);
+      }
+    }
+
     /**
      * @brief Convert a captured D3D image into encoder input textures.
      *
@@ -909,6 +967,11 @@ namespace platf::dxgi {
       }
       display = nullptr;
 
+      // The capture side has to know how many encoders depend on its images
+      if (auto vram_display = std::dynamic_pointer_cast<display_vram_t>(this->display)) {
+        vram_display->set_encoder(this, nullptr);
+      }
+
       blend_disable = make_blend(device.get(), false, false);
       if (!blend_disable) {
         return -1;
@@ -1120,6 +1183,23 @@ namespace platf::dxgi {
      * @return Conversion status.
      */
     int convert(platf::img_t &img_base) override {
+      // Garbage collect opened textures whose images have been released. base.convert() does this too,
+      // but isn't called as long as the images are converted directly, and the other way around.
+      std::erase_if(base.img_ctx_map, [](const auto &entry) {
+        return entry.second.img_weak.expired();
+      });
+      std::erase_if(direct_img_ctxs, [](const auto &entry) {
+        return entry.second.img_weak.expired();
+      });
+
+      auto &img = (img_d3d_t &) img_base;
+      if (img.direct) {
+        return take_direct(img);
+      }
+
+      if (!img.blank && return_to_own_texture()) {
+        return -1;
+      }
       return base.convert(img_base);
     }
 
@@ -1128,6 +1208,17 @@ namespace platf::dxgi {
      */
     void apply_colorspace() override {
       base.apply_colorspace(colorspace);
+      request_direct();
+    }
+
+    /**
+     * @brief Don't rely on directly converted frames anymore if the encoder failed with one.
+     */
+    void encode_failed() override {
+      if (own_buffer && frame->data[0] != own_data[0]) {
+        BOOST_LOG(warning) << "The encoder failed with a directly converted frame, desktop frames will be copied until Sunshine gets restarted"sv;
+        direct_unusable = true;
+      }
     }
 
     /**
@@ -1218,7 +1309,211 @@ namespace platf::dxgi {
     }
 
   private:
+    /**
+     * @brief Keeps a directly converted image alive as long as FFmpeg holds a reference to the frame.
+     * @details The capture side doesn't reuse images that are still referenced.
+     */
+    struct direct_frame_t {
+      std::shared_ptr<platf::img_t> img;  ///< Image from the capture side's pool.
+      texture2d_t texture;  ///< The image's encoder input texture, opened by our device.
+    };
+
+    /**
+     * @brief Encoder input texture of a captured image, opened by our device.
+     */
+    struct direct_img_ctx_t {
+      texture2d_t::const_pointer capture_texture_p = nullptr;  ///< Used to notice that the image got a new texture, not safe to use.
+      texture2d_t texture;  ///< The texture opened by our device.
+      std::weak_ptr<const platf::img_t> img_weak;  ///< Used to notice that the image is gone.
+    };
+
+    /**
+     * @brief Tell the display what our encoder input looks like, so it can convert desktop frames right into it.
+     * @details Only for AMF, whose input textures can be exchanged between frames. If anything is missing the
+     *          display just keeps delivering regular images.
+     */
+    void request_direct() {
+      if (!config::video.amd.amd_direct_convert || direct_unusable || !frame || frame->format != AV_PIX_FMT_D3D11 || !frame->buf[0]) {
+        return;
+      }
+      if (base.format != DXGI_FORMAT_NV12 && base.format != DXGI_FORMAT_P010) {
+        return;
+      }
+
+      auto vram_display = std::dynamic_pointer_cast<display_vram_t>(base.display);
+      DXGI_ADAPTER_DESC adapter_desc;
+      if (!vram_display || FAILED(vram_display->adapter->GetDesc(&adapter_desc)) || adapter_desc.VendorId != 0x1002) {
+        return;
+      }
+
+      auto color_vectors = ::video::color_vectors_from_colorspace(colorspace, true);
+      if (!color_vectors) {
+        return;
+      }
+
+      auto request = std::make_shared<direct_request_t>();
+      request->format = base.format;
+      request->width = frame->width;
+      request->height = frame->height;
+      request->hdr = base.display->is_hdr();
+      request->color_vectors = *color_vectors;
+
+      device5_t device5;
+      auto status = base.device->QueryInterface(__uuidof(ID3D11Device5), (void **) &device5);
+      if (SUCCEEDED(status)) {
+        status = device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence), (void **) &direct_fence);
+      }
+      if (SUCCEEDED(status)) {
+        status = direct_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &request->fence_handle);
+      }
+      if (FAILED(status)) {
+        BOOST_LOG(warning) << "Direct conversion isn't available, failed to create a shared fence [0x"sv << util::hex(status).to_string_view() << ']';
+        return;
+      }
+
+      direct_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+      own_buffer.reset(av_buffer_ref(frame->buf[0]));
+      own_data[0] = frame->data[0];
+      own_data[1] = frame->data[1];
+      if (!direct_event || !own_buffer) {
+        return;
+      }
+
+      direct_request = request;
+      vram_display->set_encoder(&base, std::move(request));
+    }
+
+    /**
+     * @brief Use a directly converted image as encoder input.
+     *
+     * @param img Image whose frame is already in the format of our encoder input.
+     * @return 0 when the encoder input is ready; nonzero on failure.
+     */
+    int take_direct(img_d3d_t &img) {
+      if (!direct_request || img.direct_request != direct_request) {
+        // Made for another encoder. Keep the current encoder input, the display knows about us
+        // and its next image will be of use for us.
+        return 0;
+      }
+
+      auto &img_ctx = direct_img_ctxs[img.id];
+      if (!img_ctx.texture || img_ctx.capture_texture_p != img.direct_texture.get()) {
+        img_ctx.texture.reset();
+
+        device1_t device1;
+        auto status = base.device->QueryInterface(__uuidof(ID3D11Device1), (void **) &device1);
+        if (SUCCEEDED(status)) {
+          status = device1->OpenSharedResource1(img.direct_texture_handle, __uuidof(ID3D11Texture2D), (void **) &img_ctx.texture);
+        }
+        if (FAILED(status)) {
+          BOOST_LOG(warning) << "Direct conversion failed to open the encoder input texture [0x"sv << util::hex(status).to_string_view() << "], going back to copying"sv;
+          direct_img_ctxs.erase(img.id);
+          direct_request->failed = true;
+          return 0;
+        }
+
+        img_ctx.capture_texture_p = img.direct_texture.get();
+        img_ctx.img_weak = img.weak_from_this();
+      }
+
+      // The encoder doesn't synchronize with the capture device, so the frame has to be complete before it gets it
+      if (!wait_for_fence(img.direct_fence_value)) {
+        BOOST_LOG(error) << "Direct conversion wasn't finished by the capture device in time, desktop frames will be copied until Sunshine gets restarted"sv;
+        direct_unusable = true;
+        return -1;
+      }
+
+      auto direct_frame = std::make_unique<direct_frame_t>();
+      direct_frame->img = img.shared_from_this();
+      img_ctx.texture->AddRef();
+      direct_frame->texture.reset(img_ctx.texture.get());
+
+      auto buffer = av_buffer_create(
+        (std::uint8_t *) direct_frame.get(),
+        sizeof(direct_frame_t),
+        [](void *opaque, std::uint8_t *) {
+          delete (direct_frame_t *) opaque;
+        },
+        direct_frame.get(),
+        0
+      );
+      if (!buffer) {
+        return -1;
+      }
+
+      av_buffer_unref(&frame->buf[0]);
+      frame->buf[0] = buffer;
+      frame->data[0] = (std::uint8_t *) direct_frame.release()->texture.get();
+      frame->data[1] = nullptr;  // index within a texture array
+
+      return 0;
+    }
+
+    /**
+     * @brief Make the texture that base.convert() renders to the encoder input again.
+     *
+     * @return 0 when the frame refers to our own texture; nonzero on failure.
+     */
+    int return_to_own_texture() {
+      if (!own_buffer || frame->data[0] == own_data[0]) {
+        return 0;
+      }
+
+      auto buffer = av_buffer_ref(own_buffer.get());
+      if (!buffer) {
+        return -1;
+      }
+
+      av_buffer_unref(&frame->buf[0]);
+      frame->buf[0] = buffer;
+      frame->data[0] = own_data[0];
+      frame->data[1] = own_data[1];
+
+      return 0;
+    }
+
+    /**
+     * @brief Wait until the capture device has completed a frame.
+     *
+     * @param value Fence value of the frame.
+     * @return True when the frame is complete.
+     */
+    bool wait_for_fence(std::uint64_t value) {
+      // A removed device completes all fences, a hung one gets removed by Windows after about 2 seconds
+      const auto deadline = std::chrono::steady_clock::now() + 5s;
+      while (direct_fence->GetCompletedValue() < value) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= 0ms || FAILED(direct_fence->SetEventOnCompletion(value, direct_event.get()))) {
+          return false;
+        }
+        WaitForSingleObject(direct_event.get(), (DWORD) remaining.count());
+      }
+      return true;
+    }
+
+    /**
+     * @brief Release a reference to an FFmpeg buffer.
+     *
+     * @param buffer Buffer reference to release.
+     */
+    static void free_buffer(AVBufferRef *buffer) {
+      av_buffer_unref(&buffer);
+    }
+
+    // Shared by all encode devices, so that a recreated encoder doesn't run into the same failure again
+    static inline std::atomic<bool> direct_unusable = false;  ///< Whether direct frames caused a failure of the encoder.
+
+    // The members below use the device of the base, which is destroyed last
     d3d_base_encode_device base;
+
+    std::shared_ptr<direct_request_t> direct_request;  ///< Our request for directly converted frames, if there is one.
+    fence_t direct_fence;  ///< Signaled by the capture device.
+    util::safe_ptr_v2<void, BOOL, CloseHandle> direct_event;  ///< Event used to wait for the fence.
+    std::map<std::uint32_t, direct_img_ctx_t> direct_img_ctxs;  ///< Opened encoder input textures by image ID.
+
+    util::safe_ptr<AVBufferRef, free_buffer> own_buffer;  ///< Buffer of the texture that base.convert() renders to.
+    std::array<std::uint8_t *, 2> own_data {};  ///< Data pointers of the texture that base.convert() renders to.
+
     frame_t hwframe;
   };
 
@@ -1349,6 +1644,269 @@ namespace platf::dxgi {
     return true;
   }
 
+  /**
+   * @brief Converts desktop frames right into the encoder input described by a direct_request_t.
+   * @details Lives on the capture thread and only uses the capture device, because calls from the encoder thread
+   *          to this device would have to wait as long as the capture thread waits for the next desktop frame.
+   */
+  class direct_converter_t {
+  public:
+    /**
+     * @brief Create the D3D11 objects needed for a request.
+     *
+     * @param display Display whose device does the conversion.
+     * @param direct_request Request of the encoder.
+     * @return True when frames can be converted.
+     */
+    bool init(display_base_t &display, std::shared_ptr<direct_request_t> direct_request) {
+      request = std::move(direct_request);
+      device = display.device.get();
+      device_ctx = display.device_ctx.get();
+
+      device5_t device5;
+      if (failed(device->QueryInterface(__uuidof(ID3D11Device5), (void **) &device5), "query ID3D11Device5"sv) ||
+          failed(device_ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void **) &device_ctx4), "query ID3D11DeviceContext4"sv) ||
+          failed(device5->OpenSharedFence(request->fence_handle, __uuidof(ID3D11Fence), (void **) &fence), "open the shared fence"sv)) {
+        return false;
+      }
+
+      // The choice of shaders, viewports and constants has to match d3d_base_encode_device::init_output()
+      const bool fp16 = display.capture_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+      const bool pq = request->hdr && request->format == DXGI_FORMAT_P010;
+      const bool downscaling = display.width > request->width || display.height > request->height;
+
+      auto &Y_ps_hlsl = !fp16 ? convert_yuv420_planar_y_ps_hlsl :
+                        pq    ? convert_yuv420_planar_y_ps_perceptual_quantizer_hlsl :
+                                convert_yuv420_planar_y_ps_linear_hlsl;
+      auto &UV_vs_hlsl = downscaling ? convert_yuv420_packed_uv_type0s_vs_hlsl :
+                                       convert_yuv420_packed_uv_type0_vs_hlsl;
+      auto &UV_ps_hlsl = downscaling ? (!fp16 ? convert_yuv420_packed_uv_type0s_ps_hlsl :
+                                        pq    ? convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer_hlsl :
+                                                convert_yuv420_packed_uv_type0s_ps_linear_hlsl) :
+                                       (!fp16 ? convert_yuv420_packed_uv_type0_ps_hlsl :
+                                        pq    ? convert_yuv420_packed_uv_type0_ps_perceptual_quantizer_hlsl :
+                                                convert_yuv420_packed_uv_type0_ps_linear_hlsl);
+
+      auto &Y_vs_hlsl = convert_yuv420_planar_y_vs_hlsl;
+      if (failed(device->CreateVertexShader(Y_vs_hlsl->GetBufferPointer(), Y_vs_hlsl->GetBufferSize(), nullptr, &Y_vs), "create the Y vertex shader"sv) ||
+          failed(device->CreatePixelShader(Y_ps_hlsl->GetBufferPointer(), Y_ps_hlsl->GetBufferSize(), nullptr, &Y_ps), "create the Y pixel shader"sv) ||
+          failed(device->CreateVertexShader(UV_vs_hlsl->GetBufferPointer(), UV_vs_hlsl->GetBufferSize(), nullptr, &UV_vs), "create the UV vertex shader"sv) ||
+          failed(device->CreatePixelShader(UV_ps_hlsl->GetBufferPointer(), UV_ps_hlsl->GetBufferSize(), nullptr, &UV_ps), "create the UV pixel shader"sv)) {
+        return false;
+      }
+
+      // Ensure aspect ratio is maintained
+      const float in_width = display.width;
+      const float in_height = display.height;
+      const float scalar = std::fminf(request->width / in_width, request->height / in_height);
+      const float out_width = in_width * scalar;
+      const float out_height = in_height * scalar;
+      const float offset_x = (request->width - out_width) / 2;
+      const float offset_y = (request->height - out_height) / 2;
+
+      Y_viewport = {offset_x, offset_y, out_width, out_height, 0.0f, 1.0f};
+      UV_viewport = {offset_x / 2, offset_y / 2, out_width / 2, out_height / 2, 0.0f, 1.0f};
+
+      const float subsample_offset_in[16 / sizeof(float)] {1.0f / out_width, 1.0f / out_height};  // aligned to 16-byte
+      subsample_offset = make_buffer(device, subsample_offset_in);
+
+      const std::int32_t rotation_modifier = display.display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED ? 0 : display.display_rotation - 1;
+      const std::int32_t rotation_in[16 / sizeof(std::int32_t)] {-rotation_modifier};  // aligned to 16-byte
+      rotation = make_buffer(device, rotation_in);
+
+      color_matrix = make_buffer(device, request->color_vectors);
+
+      return subsample_offset && rotation && color_matrix;
+    }
+
+    /**
+     * @brief Convert a desktop frame.
+     *
+     * @param src Desktop frame, owned by the duplication.
+     * @param img Image that takes the result.
+     * @return True when the image contains the frame, or will do so once the fence reached the image's value.
+     */
+    bool convert(ID3D11Texture2D *src, img_d3d_t &img) {
+      if (!prepare_texture(img)) {
+        return false;
+      }
+
+      shader_res_t src_res;
+      if (failed(device->CreateShaderResourceView(src, nullptr, &src_res), "read the desktop frame"sv)) {
+        return false;
+      }
+
+      // The mouse cursor code uses other constant buffer slots and sets everything else itself. It shares
+      // the sampler, the primitive topology and the disabled blending from display_ddup_vram_t::init() with us.
+      device_ctx->VSSetConstantBuffers(0, 1, &subsample_offset);
+      device_ctx->VSSetConstantBuffers(1, 1, &rotation);
+      device_ctx->VSSetConstantBuffers(3, 1, &color_matrix);
+      device_ctx->PSSetConstantBuffers(0, 1, &color_matrix);
+      device_ctx->PSSetShaderResources(0, 1, &src_res);
+
+      device_ctx->OMSetRenderTargets(1, &img.direct_Y_rtv, nullptr);
+      device_ctx->VSSetShader(Y_vs.get(), nullptr, 0);
+      device_ctx->PSSetShader(Y_ps.get(), nullptr, 0);
+      device_ctx->RSSetViewports(1, &Y_viewport);
+      device_ctx->Draw(3, 0);
+
+      device_ctx->OMSetRenderTargets(1, &img.direct_UV_rtv, nullptr);
+      device_ctx->VSSetShader(UV_vs.get(), nullptr, 0);
+      device_ctx->PSSetShader(UV_ps.get(), nullptr, 0);
+      device_ctx->RSSetViewports(1, &UV_viewport);
+      device_ctx->Draw(3, 0);
+
+      ID3D11RenderTargetView *empty_rtv = nullptr;
+      device_ctx->OMSetRenderTargets(1, &empty_rtv, nullptr);
+      ID3D11ShaderResourceView *empty_res = nullptr;
+      device_ctx->PSSetShaderResources(0, 1, &empty_res);
+
+      request->fence_value += 1;
+      if (failed(device_ctx4->Signal(fence.get(), request->fence_value), "signal the fence"sv)) {
+        return false;
+      }
+      device_ctx->Flush();
+
+      img.direct_fence_value = request->fence_value;
+      return true;
+    }
+
+    std::shared_ptr<direct_request_t> request;  ///< Request this converter was made for.
+
+  private:
+    /**
+     * @brief Log a failed D3D11 call.
+     *
+     * @param status Result of the call.
+     * @param what What the call was meant to do.
+     * @return True when the call failed.
+     */
+    static bool failed(HRESULT status, std::string_view what) {
+      if (FAILED(status)) {
+        BOOST_LOG(warning) << "Direct conversion failed to "sv << what << " [0x"sv << util::hex(status).to_string_view() << ']';
+        return true;
+      }
+      return false;
+    }
+
+    /**
+     * @brief Make sure that an image has an encoder input texture that fits the request.
+     *
+     * @param img Image from the pool.
+     * @return True when the image can be used.
+     */
+    bool prepare_texture(img_d3d_t &img) {
+      if (img.direct_texture && img.direct_request == request) {
+        return true;
+      }
+
+      img.direct_request.reset();
+      img.direct_Y_rtv.reset();
+      img.direct_UV_rtv.reset();
+      img.direct_texture.reset();
+      if (img.direct_texture_handle) {
+        CloseHandle(img.direct_texture_handle);
+        img.direct_texture_handle = nullptr;
+      }
+
+      // Without keyed mutex, because the encoder wouldn't know about it. The fence tells when the frame is complete
+      // and the image isn't reused before the encoder has released the frame.
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = request->width;
+      desc.Height = request->height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.Format = request->format;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+      if (failed(device->CreateTexture2D(&desc, nullptr, &img.direct_texture), "create an encoder input texture"sv)) {
+        return false;
+      }
+
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc {};
+      rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      rtv_desc.Format = request->format == DXGI_FORMAT_P010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+      if (failed(device->CreateRenderTargetView(img.direct_texture.get(), &rtv_desc, &img.direct_Y_rtv), "create a Y render target"sv)) {
+        return false;
+      }
+      rtv_desc.Format = request->format == DXGI_FORMAT_P010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+      if (failed(device->CreateRenderTargetView(img.direct_texture.get(), &rtv_desc, &img.direct_UV_rtv), "create a UV render target"sv)) {
+        return false;
+      }
+
+      resource1_t resource;
+      if (failed(img.direct_texture->QueryInterface(__uuidof(IDXGIResource1), (void **) &resource), "query IDXGIResource1"sv) ||
+          failed(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &img.direct_texture_handle), "share an encoder input texture"sv)) {
+        return false;
+      }
+
+      // Clear the texture to ensure the aspect ratio padding is black
+      const float Y_black[] = {0.0f, 0.0f, 0.0f, 0.0f};
+      device_ctx->ClearRenderTargetView(img.direct_Y_rtv.get(), Y_black);
+      const float UV_black[] = {0.5f, 0.5f, 0.5f, 0.5f};
+      device_ctx->ClearRenderTargetView(img.direct_UV_rtv.get(), UV_black);
+
+      img.direct_request = request;
+      return true;
+    }
+
+    // Owned by the display, which outlives the converter
+    device_t::pointer device = nullptr;  ///< Capture device.
+    device_ctx_t::pointer device_ctx = nullptr;  ///< Immediate context of the capture device.
+
+    device_ctx4_t device_ctx4;  ///< Used to signal the fence.
+    fence_t fence;  ///< Fence of the encoder device, opened by the capture device.
+
+    vs_t Y_vs;  ///< Vertex shader for the Y plane.
+    ps_t Y_ps;  ///< Pixel shader for the Y plane.
+    vs_t UV_vs;  ///< Vertex shader for the UV plane.
+    ps_t UV_ps;  ///< Pixel shader for the UV plane.
+    D3D11_VIEWPORT Y_viewport {};  ///< Position of the desktop in the Y plane.
+    D3D11_VIEWPORT UV_viewport {};  ///< Position of the desktop in the UV plane.
+    buf_t subsample_offset;  ///< Size of an output pixel.
+    buf_t rotation;  ///< Display rotation.
+    buf_t color_matrix;  ///< Color conversion vectors.
+  };
+
+  bool display_ddup_vram_t::convert_direct(ID3D11Texture2D *src, platf::img_t &img_base) {
+    auto request = get_direct_request();
+    if (!request) {
+      direct_converter.reset();
+      return false;
+    }
+
+    if (!direct_converter || direct_converter->request != request) {
+      direct_converter = std::make_shared<direct_converter_t>();
+      if (!direct_converter->init(*this, request)) {
+        BOOST_LOG(warning) << "Direct conversion isn't available, desktop frames will be copied"sv;
+        request->failed = true;
+        direct_converter.reset();
+        return false;
+      }
+      BOOST_LOG(info) << "Direct conversion enabled, desktop frames go to the encoder without a copy"sv;
+    }
+
+    auto &img = (img_d3d_t &) img_base;
+    if (!direct_converter->convert(src, img)) {
+      BOOST_LOG(warning) << "Direct conversion doesn't work, desktop frames will be copied"sv;
+      request->failed = true;
+      direct_converter.reset();
+      return false;
+    }
+
+    img.direct = true;
+    img.blank = false;
+    return true;
+  }
+
+  display_ddup_vram_t::~display_ddup_vram_t() {
+    if (direct_frames) {
+      BOOST_LOG(info) << "Direct conversion: "sv << direct_frames << " desktop frames went to the encoder without a copy, "sv << copied_frames << " were copied"sv;
+    }
+  }
+
   capture_e display_ddup_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     HRESULT status;
     DXGI_OUTDUPL_FRAME_INFO frame_info;
@@ -1404,8 +1962,20 @@ namespace platf::dxgi {
 
     const bool blend_mouse_cursor_flag = (cursor_alpha.visible || cursor_xor.visible) && cursor_visible;
 
+    // A directly converted image can't be used as background for the mouse cursor or by another encoder.
+    // But the duplication surface contains the complete desktop with every update, so this one can be treated
+    // like a new frame.
+    bool refresh_direct_flag = false;
+    if (!frame_update_flag && res) {
+      auto p_img = std::get_if<std::shared_ptr<platf::img_t>>(&last_frame_variant);
+      if (p_img && *p_img) {
+        auto &last_img = (const img_d3d_t &) **p_img;
+        refresh_direct_flag = last_img.direct && (blend_mouse_cursor_flag || last_img.direct_request != get_direct_request());
+      }
+    }
+
     texture2d_t src {};
-    if (frame_update_flag) {
+    if (frame_update_flag || refresh_direct_flag) {
       // Get the texture object from this frame
       status = res->QueryInterface(IID_ID3D11Texture2D, (void **) &src);
       if (FAILED(status)) {
@@ -1552,6 +2122,9 @@ namespace platf::dxgi {
       // Clear the blank flag now that we're ready to capture into the image
       d3d_img->blank = false;
 
+      // The image might have been converted directly the last time it was used
+      d3d_img->direct = false;
+
       return {std::move(d3d_img), std::move(lock_helper)};
     };
 
@@ -1621,12 +2194,20 @@ namespace platf::dxgi {
             return capture_e::interrupted;
           }
 
+          // Convert the frame right into the encoder input if possible, this makes the copy unnecessary
+          if (convert_direct(src.get(), *img)) {
+            direct_frames += 1;
+            last_frame_variant = img;
+            break;
+          }
+
           auto [d3d_img, lock] = get_locked_d3d_img(img);
           if (!d3d_img) {
             return capture_e::error;
           }
 
           device_ctx->CopyResource(d3d_img->capture_texture.get(), src.get());
+          copied_frames += 1;
           last_frame_variant = img;
           break;
         }
@@ -1642,6 +2223,7 @@ namespace platf::dxgi {
             }
           }
           device_ctx->CopyResource(p_surface->get(), src.get());
+          copied_frames += 1;
           break;
         }
     }
@@ -1906,6 +2488,30 @@ namespace platf::dxgi {
     }
 
     return 0;
+  }
+
+  void display_vram_t::set_encoder(const void *encoder, std::shared_ptr<direct_request_t> request) {
+    std::lock_guard lock {encoders_mutex};
+    encoders[encoder] = std::move(request);
+  }
+
+  void display_vram_t::remove_encoder(const void *encoder) {
+    std::lock_guard lock {encoders_mutex};
+    encoders.erase(encoder);
+  }
+
+  std::shared_ptr<direct_request_t> display_vram_t::get_direct_request() {
+    // A joining session gets images even before its encoder exists
+    if (image_consumers > 1) {
+      return nullptr;
+    }
+
+    std::lock_guard lock {encoders_mutex};
+    if (encoders.size() != 1) {
+      return nullptr;
+    }
+    const auto &request = encoders.begin()->second;
+    return request && !request->failed ? request : nullptr;
   }
 
   std::shared_ptr<platf::img_t> display_vram_t::alloc_img() {

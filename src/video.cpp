@@ -1723,6 +1723,7 @@ namespace video {
         while (capture_ctx_queue->peek()) {
           capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
         }
+        disp->image_consumers = capture_ctxs.size();
 
         if (switch_display_event->peek()) {
           artificial_reinit = true;
@@ -1732,6 +1733,7 @@ namespace video {
         return true;
       };
 
+      disp->image_consumers = capture_ctxs.size();
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
 
       if (artificial_reinit && status != platf::capture_e::error) {
@@ -1838,6 +1840,7 @@ namespace video {
       char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
       BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
 
+      session.device->encode_failed();
       return -1;
     }
 
@@ -1849,6 +1852,7 @@ namespace video {
       if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
         return 0;
       } else if (ret < 0) {
+        session.device->encode_failed();
         return ret;
       }
 
